@@ -2,17 +2,17 @@ use std::convert::TryFrom;
 use std::fs::File;
 use std::io;
 use std::mem::{replace, zeroed};
-use std::os::unix::io::{FromRawFd, IntoRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 use std::str::from_utf8;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{LockResult, Mutex, MutexGuard, TryLockResult};
+use std::sync::{Arc, LockResult, Mutex, MutexGuard, TryLockResult};
 use std::time::Duration;
 
 use libc::{
     ioctl,
     c_int, c_ushort, termios,
-    STDIN_FILENO, STDOUT_FILENO, STDERR_FILENO, TIOCGWINSZ,
+    TIOCGWINSZ,
 };
 
 use nix::errno::Errno;
@@ -66,9 +66,9 @@ enum SeqData {
 
 pub struct Terminal {
     info: Database,
-    out_fd: RawFd,
-    in_fd: RawFd,
-    owned_fd: bool,
+    out_fd: Arc<dyn AsFd + Sync + Send>,
+    in_fd: Arc<dyn AsFd + Sync + Send>,
+    _owned_fd: bool,
     sequences: SeqMap,
     reader: Mutex<Reader>,
     writer: Mutex<Writer>,
@@ -99,7 +99,7 @@ struct Writer {
 }
 
 impl Terminal {
-    fn new(in_fd: RawFd, out_fd: RawFd, owned_fd: bool) -> io::Result<Terminal> {
+    fn new(in_fd: Arc<dyn AsFd + Sync + Send>, out_fd: Arc<dyn AsFd + Sync + Send>, _owned_fd: bool) -> io::Result<Terminal> {
         let info = Database::from_env().map_err(ti_to_io)?;
         let sequences = sequences(&info);
 
@@ -107,7 +107,7 @@ impl Terminal {
             info,
             in_fd,
             out_fd,
-            owned_fd,
+            _owned_fd,
             sequences,
             reader: Mutex::new(Reader{
                 in_buffer: Vec::new(),
@@ -119,23 +119,19 @@ impl Terminal {
     }
 
     pub fn open<P: AsRef<Path>>(path: P) -> io::Result<Terminal> {
-        let fd = open_rw(path)?;
+        let fd = Arc::new(open_rw(path)?);
 
-        let r = Terminal::new(fd, fd, true);
-
-        if r.is_err() {
-            unsafe { close_fd(fd); }
-        }
+        let r = Terminal::new(fd.clone(), fd, true);
 
         r
     }
 
     pub fn stdout() -> io::Result<Terminal> {
-        Terminal::new(STDIN_FILENO, STDOUT_FILENO, false)
+        Terminal::new(Arc::new(io::stdin()), Arc::new(io::stdout()), false)
     }
 
     pub fn stderr() -> io::Result<Terminal> {
-        Terminal::new(STDIN_FILENO, STDERR_FILENO, false)
+        Terminal::new(Arc::new(io::stdin()), Arc::new(io::stderr()), false)
     }
 
     pub fn name(&self) -> &str {
@@ -302,10 +298,6 @@ impl Drop for Terminal {
         if let Err(e) = self.set_cursor_mode(CursorMode::Normal) {
             eprintln!("failed to restore terminal: {}", e);
         }
-
-        if self.owned_fd {
-            unsafe { close_fd(self.out_fd); }
-        }
     }
 }
 
@@ -323,7 +315,7 @@ impl<'a> TerminalReadGuard<'a> {
             config: PrepareConfig) -> io::Result<PrepareState> {
         use nix::sys::termios::SpecialCharacterIndices::*;
 
-        let old_tio = tcgetattr(self.term.in_fd).map_err(nix_to_io)?;
+        let old_tio = tcgetattr(self.term.in_fd.as_fd()).map_err(nix_to_io)?;
         let mut tio = old_tio.clone();
 
         let mut state = PrepareState{
@@ -371,7 +363,7 @@ impl<'a> TerminalReadGuard<'a> {
         // Allow a read to return after 0 deciseconds
         tio.control_chars[VTIME as usize] = 0;
 
-        tcsetattr(self.term.in_fd, SetArg::TCSANOW, &tio).map_err(nix_to_io)?;
+        tcsetattr(self.term.in_fd.as_fd(), SetArg::TCSANOW, &tio).map_err(nix_to_io)?;
 
         if config.enable_mouse {
             if writer.enable_mouse(config.always_track_motion)? {
@@ -430,7 +422,7 @@ impl<'a> TerminalReadGuard<'a> {
 
         writer.flush()?;
 
-        tcsetattr(self.term.in_fd, SetArg::TCSANOW, &state.old_tio.into()).map_err(nix_to_io)?;
+        tcsetattr(self.term.in_fd.as_fd(), SetArg::TCSANOW, &state.old_tio.into()).map_err(nix_to_io)?;
 
         unsafe {
             if let Some(ref old) = state.old_sigcont {
@@ -465,16 +457,14 @@ impl<'a> TerminalReadGuard<'a> {
         let mut timeout = timeout.map(to_timeval);
 
         let n = loop {
-            let in_fd = self.term.in_fd;
-
             let mut r_fds = FdSet::new();
-            r_fds.insert(in_fd);
+            r_fds.insert(self.term.in_fd.as_fd());
 
             // FIXME: FdSet does not implement Copy or Clone
             let mut e_fds = FdSet::new();
-            e_fds.insert(in_fd);
+            e_fds.insert(self.term.in_fd.as_fd());
 
-            match select(in_fd + 1,
+            match select(None,
                     Some(&mut r_fds), None, Some(&mut e_fds), timeout.as_mut()) {
                 Ok(n) => break n,
                 Err(Errno::EINTR) =>
@@ -572,7 +562,7 @@ impl<'a> TerminalReadGuard<'a> {
         }
 
         loop {
-            match read(self.term.in_fd, buf) {
+            match read(&self.term.in_fd, buf) {
                 Ok(n) => break Ok(Some(Event::Raw(n))),
                 Err(Errno::EINTR) => {
                     if let Some(sig) = take_signal() {
@@ -668,7 +658,7 @@ impl<'a> TerminalWriteGuard<'a> {
     }
 
     pub fn size(&self) -> io::Result<Size> {
-        get_winsize(self.term.out_fd)
+        get_winsize(self.term.out_fd.as_fd().as_raw_fd())
     }
 
     fn disable_keypad(&mut self) -> io::Result<()> {
@@ -1026,7 +1016,7 @@ impl<'a> TerminalWriteGuard<'a> {
                 break Ok(());
             }
 
-            match write(self.term.out_fd, buf) {
+            match write(self.term.out_fd.as_fd(), buf) {
                 Ok(0) => break Err(io::Error::from(io::ErrorKind::WriteZero)),
                 Ok(n) => offset += n,
                 Err(Errno::EINTR) => continue,
@@ -1131,11 +1121,7 @@ struct Resume {
     config: PrepareConfig,
 }
 
-unsafe fn close_fd(fd: RawFd) {
-    drop(File::from_raw_fd(fd));
-}
-
-fn open_rw<P: AsRef<Path>>(path: P) -> io::Result<RawFd> {
+fn open_rw<P: AsRef<Path>>(path: P) -> io::Result<File> {
     use std::fs::OpenOptions;
 
     let file = OpenOptions::new()
@@ -1143,7 +1129,7 @@ fn open_rw<P: AsRef<Path>>(path: P) -> io::Result<RawFd> {
         .write(true)
         .open(path)?;
 
-    Ok(file.into_raw_fd())
+    Ok(file)
 }
 
 #[repr(C)]
@@ -1190,7 +1176,7 @@ fn ti_to_io(e: terminfo::Error) -> io::Error {
 }
 
 fn to_timeval(d: Duration) -> TimeVal {
-    const MAX_SECS: i64 = i64::max_value() / 1_000;
+    const MAX_SECS: i64 = i64::MAX / 1_000;
 
     let secs = match d.as_secs() {
         n if n > MAX_SECS as u64 => MAX_SECS,
@@ -1416,8 +1402,8 @@ fn not_supported(op: &str) -> io::Error {
 
 #[cfg(target_pointer_width = "64")]
 fn to_u32(u: usize) -> u32 {
-    if u > u32::max_value() as usize {
-        u32::max_value()
+    if u > u32::MAX as usize {
+        u32::MAX
     } else {
         u as u32
     }
